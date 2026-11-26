@@ -18,16 +18,16 @@ import { InMemoryStorageService, StorageScope, StorageTarget } from '../../../..
 import { getSessionApplication } from '../../../../../services/sessions/common/sessionApplication.js';
 import { ISession, ISessionEnvironment, ISessionWorkspace } from '../../../../../services/sessions/common/session.js';
 import { buildTestSession, buildTestWorkspace } from '../../common/testSessionBuilder.js';
-import { IWorkspace, IWorkspaceContextService, IWorkspaceFolder, IWorkspaceFoldersChangeEvent } from '../../../../../../platform/workspace/common/workspace.js';
+import { IWorkspace, IWorkspaceContextService, IWorkspaceFolder, IWorkspaceFoldersChangeEvent, WorkbenchMode } from '../../../../../../platform/workspace/common/workspace.js';
 import { upcastPartial } from '../../../../../../base/test/common/mock.js';
 import { AGENT_HOST_SCHEME } from '../../../../../../platform/agentHost/common/agentHostUri.js';
 import { UriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentityService.js';
 import { InMemoryFileSystemProvider } from '../../../../../../platform/files/common/inMemoryFilesystemProvider.js';
 import { FileService } from '../../../../../../platform/files/common/fileService.js';
 import { IUriIdentityService } from '../../../../../../platform/uriIdentity/common/uriIdentity.js';
-import { extUriBiasedIgnorePathCase } from '../../../../../../base/common/resources.js';
-import { getInboxWorkspaceFilter, getInboxWorkspaceOptions, getSessionFilterActionId, getSessionFilterOptions, getWorktreeFilterKeys, listsQuickChatsIn, SessionFilter, sessionFilterKey, SessionsListFilters, SessionsWorktreeOpener } from '../../../browser/views/sessionsListFilters.js';
-import { AutomationSessionsListMode, SESSIONS_LIST_SHOW_AUTOMATION_SESSIONS_SETTING } from '../../../common/sessionConfig.js';
+import { extUri, extUriBiasedIgnorePathCase } from '../../../../../../base/common/resources.js';
+import { createWorkspaceScopeBarEnabled, getInboxWorkspaceFilter, getInboxWorkspaceOptions, getSessionFilterActionId, getSessionFilterOptions, getWorktreeFilterKeys, listsQuickChatsIn, SessionFilter, sessionFilterKey, SessionsListFilters, SessionsWorktreeOpener } from '../../../browser/views/sessionsListFilters.js';
+import { AutomationSessionsListMode, SESSIONS_LIST_SHOW_AUTOMATION_SESSIONS_SETTING, SESSIONS_LIST_WORKSPACES_FILTER_SETTING } from '../../../common/sessionConfig.js';
 
 suite('SessionsListFilters', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -358,6 +358,21 @@ suite('SessionsListFilters', () => {
 				['local', 'file:///home/user/projects/other/app'],
 			],
 		});
+	});
+
+	test('Inbox scope matches a workspace picked with different path casing only where the file system ignores case', () => {
+		const session = buildTestSession({ id: 'app', title: 'App', workspace: 'app' }).session;
+		const picked = { environment: 'local', resource: 'file:///home/user/projects/APP', label: 'APP' };
+		const ignoreCase = createFilters();
+		const caseSensitive = store.add(new SessionsListFilters(store.add(new InMemoryStorageService()), store.add(new NullLogService()), new TestConfigurationService(), upcastPartial<IUriIdentityService>({ extUri })));
+		for (const filters of [ignoreCase, caseSensitive]) {
+			filters.setInboxWorkspace(picked);
+		}
+		assert.deepStrictEqual({
+			ignoreCase: ignoreCase.matchesInboxScope(session),
+			caseSensitive: caseSensitive.matchesInboxScope(session),
+			otherEnvironment: ignoreCase.isSameInboxWorkspace(picked, { ...picked, environment: 'ssh:work' }),
+		}, { ignoreCase: true, caseSensitive: false, otherEnvironment: false });
 	});
 
 	test('Inbox scope persists, resets and restores independently of ordinary environment filters', () => {
@@ -738,20 +753,33 @@ suite('SessionsListFilters', () => {
 		]);
 	});
 
-	test('lists quick chats while the window is about all sessions, and otherwise only while it has no folder, following its folders and scope', () => {
+	function createWorkspaceContext() {
 		const folders: URI[] = [];
-		// A plain empty window: no folder and no scope
+		// A plain empty window: no folder, no scope, the editor mode
 		let scope: URI | undefined = undefined;
+		let mode = WorkbenchMode.Editor;
 		const onDidChangeWorkspaceFolders = store.add(new Emitter<IWorkspaceFoldersChangeEvent>());
 		const onDidChangeWorkbenchScope = store.add(new Emitter<URI | undefined>());
+		const onDidChangeWorkbenchMode = store.add(new Emitter<WorkbenchMode>());
 		const workspace = upcastPartial<IWorkspaceContextService>({
 			onDidChangeWorkspaceFolders: onDidChangeWorkspaceFolders.event,
 			onDidChangeWorkbenchScope: onDidChangeWorkbenchScope.event,
+			onDidChangeWorkbenchMode: onDidChangeWorkbenchMode.event,
 			getWorkbenchScope: () => scope,
+			getWorkbenchMode: () => mode,
 			getWorkspace: () => upcastPartial<IWorkspace>({ folders: folders.map(uri => upcastPartial<IWorkspaceFolder>({ uri })) }),
 		});
-		const changeFolders = (change: () => void) => { change(); onDidChangeWorkspaceFolders.fire({ added: [], removed: [], changed: [] }); };
 		const changeScope = (value: URI | undefined) => { scope = value; onDidChangeWorkbenchScope.fire(value); };
+		return {
+			workspace, folders,
+			changeFolders: (change: () => void) => { change(); onDidChangeWorkspaceFolders.fire({ added: [], removed: [], changed: [] }); },
+			changeScope,
+			changeMode: (value: WorkbenchMode) => { mode = value; onDidChangeWorkbenchMode.fire(value); },
+		};
+	}
+
+	test('lists quick chats while the window is about all sessions or in the Agents mode, and otherwise only while it has no folder, following its folders, scope and mode', () => {
+		const { workspace, folders, changeFolders, changeScope, changeMode } = createWorkspaceContext();
 		const listsQuickChats = listsQuickChatsIn(workspace);
 		const seen: boolean[] = [];
 		store.add(autorun(reader => { seen.push(listsQuickChats.read(reader)); }));
@@ -760,11 +788,65 @@ suite('SessionsListFilters', () => {
 		changeScope(URI.file('/work/vscode'));
 		changeScope(undefined);
 		changeScope(URI.file('/work/vscode'));
+		changeMode(WorkbenchMode.Agents);
+		changeMode(WorkbenchMode.Editor);
 		changeFolders(() => folders.pop());
 
 		assert.deepStrictEqual(seen, [
-			// Plain empty window, a folder added (still all sessions, no change), scoped to its folder, all sessions, its own folder again, the last folder removed
-			true, false, true, false, true,
+			// Plain empty window, a folder added (still all sessions, no change), scoped to its folder, all sessions, its own folder again,
+			// the Agents mode with a workspace picked in the scope bar, the editor mode, the last folder removed
+			true, false, true, false, true, false, true,
 		]);
 	});
+
+	test('shows the workspace scope bar only with its setting on and in the Agents mode, following both', async () => {
+		const { workspace, changeMode } = createWorkspaceContext();
+		const configurationService = new TestConfigurationService({ [SESSIONS_LIST_WORKSPACES_FILTER_SETTING]: false });
+		store.add(configurationService.onDidChangeConfigurationEmitter);
+		const owner = {};
+		const enabled = createWorkspaceScopeBarEnabled(owner, workspace, configurationService);
+		const seen: boolean[] = [];
+		store.add(autorun(reader => { seen.push(enabled.read(reader)); }));
+		const setSetting = async (value: boolean) => {
+			await configurationService.setUserConfiguration(SESSIONS_LIST_WORKSPACES_FILTER_SETTING, value);
+			configurationService.onDidChangeConfigurationEmitter.fire({
+				affectsConfiguration: section => section === SESSIONS_LIST_WORKSPACES_FILTER_SETTING,
+				affectedKeys: new Set([SESSIONS_LIST_WORKSPACES_FILTER_SETTING]),
+				change: { keys: [SESSIONS_LIST_WORKSPACES_FILTER_SETTING], overrides: [] },
+				source: ConfigurationTarget.USER,
+			});
+		};
+
+		changeMode(WorkbenchMode.Agents);
+		await setSetting(true);
+		changeMode(WorkbenchMode.Editor);
+		changeMode(WorkbenchMode.Agents);
+		await setSetting(false);
+		// Off in an editor window, the Agents mode with it off (no change), on, the editor mode, the Agents mode again, off
+		assert.deepStrictEqual(seen, [false, true, false, true, false]);
+	});
+
+	test('shows the scope picked in another list of the window, as it changes, and keeps its own scope otherwise', () => {
+		const storage = store.add(new InMemoryStorageService());
+		const first = createFilters(storage);
+		const second = createFilters(storage);
+		const other = createFilters();
+		let changes = 0;
+		store.add(second.onDidChange(() => changes++));
+		const workspace = getInboxWorkspaceFilter(buildTestSession({ id: 'app', title: 'App', workspace: 'app' }).session);
+
+		first.setInboxWorkspace(workspace);
+		const picked = { second: second.inboxScope, changes };
+		second.setInboxWorkspace('none');
+		const own = { first: first.inboxScope, changes };
+
+		assert.deepStrictEqual({ picked, own, other: other.inboxScope }, {
+			picked: { second: { workspace }, changes: 1 },
+			// Its own pick changes it once, and the other list too
+			own: { first: { workspace: 'none' }, changes: 2 },
+			// A list on other storage, as of another profile, keeps its own scope
+			other: {},
+		});
+	});
+
 });
